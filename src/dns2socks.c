@@ -254,7 +254,7 @@ static int g_bConsole=0;		//console output enabled?
 static FILE* g_pLogFile=NULL;	//log file pointer
 
 #define GetSysError(iErrNo) strerror(iErrNo)
-#define FreeSysError(szString)	//nothing to do
+#define FreeSysError(szString) ((void)0)	//nothing to do
 
 static void OutputToLog(unsigned int uOutputSettingBits, const char* szFormatString, ...)
 {
@@ -297,7 +297,7 @@ static void OutputToLog(unsigned int uOutputSettingBits, const char* szFormatStr
 	if(iLen<0)	//error?
 		return;
 	iLen+=iLenPrefix;
-	if(iLen>=sizeof(szBuf))	//truncated? -> make sure to add \0
+	if(iLen>=(int)sizeof(szBuf))	//truncated? -> make sure to add \0
 	{
 		szBuf[sizeof(szBuf)-1]='\0';
 		iLen=sizeof(szBuf)-1;
@@ -1523,7 +1523,7 @@ int main(int iArgCount, char** szaArgs)
 		else
 		{
 			//try to parse address
-			if(iAddrCount<sizeof(saAddresses)/sizeof(*saAddresses))
+			if(iAddrCount<(int)(sizeof(saAddresses)/sizeof(*saAddresses)))
 			{
 				if(!ParseIpAndPort(saAddresses[iAddrCount].iFlag, saAddresses[iAddrCount].szName, saAddresses[iAddrCount].szDefaultPort, szCurArg, saAddresses[iAddrCount].psAddr))
 					return 1;
@@ -1595,7 +1595,7 @@ int main(int iArgCount, char** szaArgs)
 	}
 
 	//fill unspecified addresses with default values
-	while(iAddrCount<sizeof(saAddresses)/sizeof(*saAddresses))
+	while(iAddrCount<(int)(sizeof(saAddresses)/sizeof(*saAddresses)))
 	{
 		if(!ParseIpAndPort(saAddresses[iAddrCount].iFlag, saAddresses[iAddrCount].szName, saAddresses[iAddrCount].szDefaultPort, (char*)saAddresses[iAddrCount].szDefaultAddress, saAddresses[iAddrCount].psAddr))
 			return 1;
@@ -1638,8 +1638,9 @@ int main(int iArgCount, char** szaArgs)
 	if(g_sDnsSrvAddr.ss_family==AF_UNSPEC)	//name for DNS server?
 	{
 		//sin6_addr contains pointer to name, see ParseIpAndPort (max. length is 255)
-		strcpy((char*)u16aBuf+512, *(char**)&((struct sockaddr_in6*)&g_sDnsSrvAddr)->sin6_addr);
-		sprintf((char*)u16aBuf+768, "%hu", ntohs(((struct sockaddr_in6*)&g_sDnsSrvAddr)->sin6_port));
+		strncpy((char*)u16aBuf+512, *(char**)&((struct sockaddr_in6*)&g_sDnsSrvAddr)->sin6_addr, 255);
+		((char*)u16aBuf+512)[255]='\0';
+		snprintf((char*)u16aBuf+768, 256, "%hu", ntohs(((struct sockaddr_in6*)&g_sDnsSrvAddr)->sin6_port));
 	}
 	else if(getnameinfo((struct sockaddr*)&g_sDnsSrvAddr, GetAddrLen(&g_sDnsSrvAddr), (char*)u16aBuf+512, 256, (char*)u16aBuf+768, 256, NI_NUMERICHOST|NI_NUMERICSERV))
 	{

@@ -1,5 +1,17 @@
 # Changelog
 
+## v2.4
+
+- finish the bounded string-op convergence: the DNS server name copy in the
+  status page (strcpy, bound only by ParseIpAndPort's distant `<256` check)
+  is now strncpy with an explicit NUL, and the port sprintf is now snprintf
+  (no behavior change); the remaining fixed-literal strcpy calls stay, each
+  provably fits its slot (longest literal 15 chars into a 256-byte slot)
+- silence all 9 `-Wall -Wextra` warnings (0 new, 9 fixed): the POSIX
+  FreeSysError no-op macro is now `((void)0)` (was an empty body under `if`),
+  and the three sign-compare sites use explicit `(int)` casts
+- build check: actions/checkout v4 -> v7.0.1
+
 ## v2.3
 
 - use snprintf/strncat with explicit bounds in the HTTP CONNECT command
