@@ -632,6 +632,8 @@ static int AddEcsOption(uint16_t* u16aRequest, uint16_t* u16aDestBuf)
 				//no EDNS Client Subnet option -> add it
 				break;
 			}
+			if(pu8OptionsEnd-pu8Pos<4)	//truncated option header (code+length)?
+				return InvalidDnsMsgErrorOutput(-1);	//failed
 			u16CurOptLen=ntohs(*(uint16_t*)(pu8Pos+2))+4;
 			if(u16CurOptLen<4 || pu8Pos>pu8OptionsEnd-u16CurOptLen)	//overflow or beyond end of message?
 				return InvalidDnsMsgErrorOutput(-1);	//failed
@@ -693,34 +695,41 @@ static int HandleHttpProxy(SOCKET hSock, char* caBuf)
 		if(iRet<=0)
 		{
 			if(iRet==SOCKET_ERROR)
-				OutputToLog(OUTPUT_ALL, "The HTTP proxy has closed the connection unexpectedly");
-			else
 			{
 				szErrMsg=GetSysError(WSAGetLastError());
 				OutputToLog(OUTPUT_ALL, "Receiving from HTTP proxy has failed: %s", szErrMsg);
 				FreeSysError(szErrMsg);
 			}
+			else
+				OutputToLog(OUTPUT_ALL, "The HTTP proxy has closed the connection unexpectedly");
 			return 0;	//error
 		}
 		iPos+=iRet;
 		if(iPos<4)
 			continue;	//continue receiving
 		//check header, must begin with HTTP
-		if(caBuf[0]=='H' || caBuf[1]=='T' || caBuf[2]=='T' || caBuf[3]=='P')
+		if(caBuf[0]=='H' && caBuf[1]=='T' && caBuf[2]=='T' && caBuf[3]=='P')
 		{
 			caBuf[iPos]='\0';	//terminate the string
 			//try to find empty line that marks the end of the HTTP proxy answer
 			szPosEnd=strstr(caBuf, "\r\n\r\n");
 			if(!szPosEnd)
-				continue;	//continue receiving
+			{
+				if(iPos<2000)
+					continue;	//continue receiving
+				//header does not fit into the buffer; do not recv with size 0
+				OutputToLog(OUTPUT_ALL, "Invalid answer from HTTP proxy");
+				return 0;	//error
+			}
 			//extract status code -> scan for space character (also stops on any control character)
 			szPosStatus=caBuf+4;
 			while(*(unsigned char*)szPosStatus>' ')
 				++szPosStatus;
 			if(*szPosStatus==' ')
 			{
-				//we want: 200 Connection established
-				if(atoi(++szPosStatus)==200)
+				//we want: 200 Connection established (exactly "200", not e.g. "200x")
+				++szPosStatus;
+				if(szPosStatus[0]=='2' && szPosStatus[1]=='0' && szPosStatus[2]=='0' && (szPosStatus[3]==' ' || szPosStatus[3]=='\r'))
 					break;	//header reception complete
 				//find end of line (must be there, otherwise upper search for empty line would have failed
 				szPosEnd=strchr(szPosStatus, '\r');
@@ -992,6 +1001,13 @@ THREAD_FUNCTION(DnsThread, pEntry)
 		//store answer in cache
 		EnterCriticalSection(&g_sCritSect);
 		psEntry->u16aAnswer=(uint16_t*)malloc(iLen);
+		if(!psEntry->u16aAnswer)
+		{
+			OutputToLog(OUTPUT_ALL, "Allocating memory for a DNS answer has failed");
+			RemoveEntry(psEntry, (SOCKET)SOCKET_ERROR, 0);	//already in critical section
+			LeaveCriticalSection(&g_sCritSect);
+			return 0;
+		}
 		memcpy(psEntry->u16aAnswer, u16aBuf, iLen);
 		//copy ID
 		psEntry->u16aAnswer[1]=psEntry->u16aRequest[1];
@@ -1027,7 +1043,14 @@ static void HandleDnsRequest(uint16_t* u16aRequest, int iLen, void* pClientAddr,
 		if(!psEntry)
 		{
 			//create new entry (length of struct SEntry up to u16aRequest plus request length plus 2 for length)
-			psEntry=(struct SEntry*)malloc(((uint8_t*)psEntry->u16aRequest-(uint8_t*)psEntry)+iLen+2);
+			psEntry=(struct SEntry*)malloc(offsetof(struct SEntry, u16aRequest)+iLen+2);
+			if(!psEntry)
+			{
+				OutputToLog(OUTPUT_ALL, "Allocating memory for a DNS request has failed");
+				if(iAddrLen==sizeof(SOCKET))	//TCP client socket is ours now
+					closesocket(*(SOCKET*)pClientAddr);
+				break;
+			}
 			psEntry->iTime=(time_t)-1;
 			psEntry->u16aAnswer=NULL;
 			psEntry->uAddrLen=(unsigned char)iAddrLen;
@@ -1050,11 +1073,26 @@ static void HandleDnsRequest(uint16_t* u16aRequest, int iLen, void* pClientAddr,
 					uLen=*pu8Pos;
 					if(!uLen)
 					{
-						OutputToLog(OUTPUT_ALL, "%3u %s", g_uCacheCount, (char*)((uint8_t*)u16aRequest+13));
+						//only output a real name: for a root query (first
+						//byte 0) the string at +13 is not NUL-terminated
+						//within the request and would be read past its end
+						if(pu8Pos!=(uint8_t*)u16aRequest+12)
+							OutputToLog(OUTPUT_ALL, "%3u %s", g_uCacheCount, (char*)((uint8_t*)u16aRequest+13));
 						break;
 					}
 					if(uLen>=0xc0)	//compression used? (reference to other name via offset)
 						break;		//no output in this case
+					if(pu8Pos+uLen+1>=pu8End)	//label plus following length byte must fit
+						break;		//no output in this case
+					//keep the log line intact: replace non-printable label
+					//bytes (incl. NUL and newline) coming from the client
+					{
+						uint8_t* pu8Label;
+
+						for(pu8Label=pu8Pos+1; pu8Label<=pu8Pos+uLen; ++pu8Label)
+							if(*pu8Label<=' ' || *pu8Label>=0x7f)
+								*pu8Label='?';
+					}
 					*pu8Pos='.';	//replace length by .
 					pu8Pos+=uLen+1;
 				}
@@ -1191,15 +1229,24 @@ THREAD_FUNCTION(TcpThread, pAddr)
 			iLen=recv(hSock, (char*)u16aBuf+iCurBufLen, sizeof(u16aBuf)-iCurBufLen, 0);
 			if(iLen<=0)
 			{
-				szErrMsg=GetSysError(WSAGetLastError());
-				closesocket(hSock);
-				OutputToLog(OUTPUT_ALL, "DNS request on TCP broken: %s", szErrMsg);
-				FreeSysError(szErrMsg);
+				if(iLen==SOCKET_ERROR)
+				{
+					szErrMsg=GetSysError(WSAGetLastError());	//before closesocket may change it
+					closesocket(hSock);
+					OutputToLog(OUTPUT_ALL, "DNS request on TCP broken: %s", szErrMsg);
+					FreeSysError(szErrMsg);
+				}
+				else
+				{
+					closesocket(hSock);
+					OutputToLog(OUTPUT_ALL, "DNS request on TCP broken: connection closed");
+				}
 				break;
 			}
 			iCurBufLen+=iLen;
-			//got the whole DNS request?
-			if(iCurBufLen>=2 && (u16ReqLen=ntohs(*u16aBuf))+2>=iCurBufLen)
+			//got the whole DNS request? (2 byte length plus that many bytes;
+			//a partial request must not be forwarded)
+			if(iCurBufLen>=2 && iCurBufLen>=(u16ReqLen=ntohs(*u16aBuf))+2)
 			{
 				if(u16ReqLen>12)	//12 bytes header plus at least one byte of data
 					HandleDnsRequest(u16aBuf+1, u16ReqLen, &hSock, sizeof(hSock));	//HandleDnsRequest takes care of hSock now
@@ -1211,6 +1258,25 @@ THREAD_FUNCTION(TcpThread, pAddr)
 	}
 	closesocket(hSockServer);
 	return 0;
+}
+
+//parses a plain decimal number (digits only, no sign/space/trailing junk,
+//unlike atoi which also wraps on overflow); returns -1 if invalid or > iMax
+static int ParseDecimal(const char* szNumber, int iMax)
+{
+	long lValue=0;
+
+	if(!*szNumber)
+		return -1;	//empty
+	for(; *szNumber; ++szNumber)
+	{
+		if(*szNumber<'0' || *szNumber>'9')
+			return -1;	//invalid character
+		lValue=lValue*10+(*szNumber-'0');
+		if(lValue>iMax)
+			return -1;	//too large (also prevents overflow)
+	}
+	return (int)lValue;
 }
 
 //parses parameter /e:IP/Bits
@@ -1258,12 +1324,14 @@ static int ParseEcs(char* szIpAndAmountBits)
 			iMaxBits=128;
 			break;
 		default:
+			freeaddrinfo(psResult);
 			OutputFatal("\nInvalid address '%s' specified for EDNS Client Subnet!\n", szIpAndAmountBits);
 			return 0;	//error
 		}
+		freeaddrinfo(psResult);
 	}
 	//check amount of bits to use
-	iBits=atoi(szPos+1);
+	iBits=ParseDecimal(szPos+1, iMaxBits);
 	if(iBits<=0 || iBits>iMaxBits)
 	{
 		OutputFatal("\nInvalid amount of bits '%s' specified for EDNS Client Subnet!\n", szPos+1);
@@ -1295,6 +1363,7 @@ static int ParseIpAndPort(int iFlag, const char* szParamName, const char* szPort
 	struct addrinfo sHint;
 	struct addrinfo* psResult;
 	char* szPos;
+	int iPort;
 
 	if(strchr(szIpAndPort, '.'))
 	{
@@ -1320,8 +1389,22 @@ static int ParseIpAndPort(int iFlag, const char* szParamName, const char* szPort
 				//is there a port specification?
 				if(szPos[1]==':')
 					szPort=szPos+2;
+				else if(szPos[1])
+				{
+					OutputFatal("\nInvalid address '%s' specified for %s!\n", szIpAndPort, szParamName);
+					return 0;	//error, junk after ']'
+				}
 			}
 		}
+	}
+
+	//validate port ourselves: on getaddrinfo failure the fallback below
+	//must not silently wrap e.g. 65537 to port 1 via a uint16_t cast
+	iPort=ParseDecimal(szPort, 65535);
+	if(iPort<=0)
+	{
+		OutputFatal("\nInvalid address '%s' and port '%s' specified for %s!\n", szIpAndPort, szPort, szParamName);
+		return 0;	//error
 	}
 
 	//prepare hint: only numeric values
@@ -1335,7 +1418,7 @@ static int ParseIpAndPort(int iFlag, const char* szParamName, const char* szPort
 		((struct sockaddr_in*)psAddr)->sin_addr.s_addr=inet_addr(szIpAndPort);
 		if(INADDR_NONE!=((struct sockaddr_in*)psAddr)->sin_addr.s_addr)
 		{
-			((struct sockaddr_in*)psAddr)->sin_port=htons((uint16_t)atoi(szPort));
+			((struct sockaddr_in*)psAddr)->sin_port=htons((uint16_t)iPort);
 			if(((struct sockaddr_in*)psAddr)->sin_port)
 			{
 				((struct sockaddr_in*)psAddr)->sin_family=AF_INET;
@@ -1349,7 +1432,7 @@ static int ParseIpAndPort(int iFlag, const char* szParamName, const char* szPort
 
 			if(uLen<256 && uLen)
 			{
-				((struct sockaddr_in6*)&g_sDnsSrvAddr)->sin6_port=htons((uint16_t)atoi(szPort));
+				((struct sockaddr_in6*)&g_sDnsSrvAddr)->sin6_port=htons((uint16_t)iPort);
 				if(((struct sockaddr_in6*)&g_sDnsSrvAddr)->sin6_port)
 				{
 					g_sDnsSrvAddr.ss_family=AF_UNSPEC;	//this marks usage of name
@@ -1365,6 +1448,7 @@ static int ParseIpAndPort(int iFlag, const char* szParamName, const char* szPort
 	if(psResult->ai_addrlen>sizeof(*psAddr))
 	{
 		//should never happen
+		freeaddrinfo(psResult);
 		OutputFatal("\nAddress '%s' and port '%s' specified for %s too long for internal storage!\n", szIpAndPort, szPort, szParamName);
 		return 0;	//error
 	}
@@ -1723,6 +1807,11 @@ int main(int iArgCount, char** szaArgs)
 	{
 		g_iUsrPwdLen=(int)(uUserLen+uPasswordLen+3);
 		g_uaUsrPwd=(unsigned char*)malloc(g_iUsrPwdLen);
+		if(!g_uaUsrPwd)
+		{
+			OutputFatal("\nAllocating memory for authentication has failed!\n");
+			return 1;
+		}
 		g_uaUsrPwd[0]=1;	//version 1
 		g_uaUsrPwd[1]=(unsigned char)uUserLen;
 		memcpy(g_uaUsrPwd+2, szUser, uUserLen);

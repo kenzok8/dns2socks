@@ -10,6 +10,7 @@
 #include <WinSock2.h>
 #include <WS2tcpip.h>
 #include <stdio.h>
+#include <stddef.h>
 #include <time.h>
 #include <stdint.h>
 
@@ -22,6 +23,7 @@
 #include <arpa/inet.h>
 #include <netdb.h>
 #include <stdio.h>
+#include <stddef.h>
 #include <stdlib.h>
 #include <stdarg.h>
 #include <stdint.h>
